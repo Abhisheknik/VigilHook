@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "dist/webhook-guard-ui/browser",
+  "rewrites": [
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
+}
