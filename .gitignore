@@ -1,0 +1,17 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# SQLite local databases
+*.db
+*.db-shm
+*.db-wal
+
+# Build & Dependencies
+bin/
+obj/
+node_modules/
+dist/
+.angular/
+.neon

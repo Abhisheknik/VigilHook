@@ -1,0 +1,16 @@
+# WebhookGuard AI — Project Rules & Architecture
+
+## Core Stack & Conventions
+
+### Backend (`WebhookGuard.Api`)
+- **Framework**: .NET 8 Web API
+- **Persistence**: Entity Framework Core (EF Core)
+- **Async Dead-Letter Queue (DLQ)**: Use `System.Threading.Channels` for asynchronous Dead-Letter Queue processing (producer/consumer background worker pattern).
+- **LLM Repair Service**: Implement an `ILlmRepairService` abstraction supporting both:
+  - Local **Ollama** (`http://localhost:11434`)
+  - **Groq** OpenAI-compatible endpoints
+
+### Frontend (`webhook-guard-ui`)
+- **Framework**: Angular 19
+- **Component Model**: Standalone components only (no NgModules)
+- **State Management**: Angular Signals (`signal`, `computed`, `effect`) for reactive state

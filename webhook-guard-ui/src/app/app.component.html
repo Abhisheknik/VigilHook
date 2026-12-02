@@ -1,0 +1,521 @@
+<div class="studio-shell">
+  <!-- 56px Command Header -->
+  <header class="command-header">
+    <div class="header-left">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="24" height="24" fill="none">
+            <rect width="32" height="32" rx="8" fill="#FAFAFA" />
+            <path d="M8.5 10L14.5 22.5L20.5 10C21.3 8.4 23.5 8.9 23.5 10.7V16C23.5 17.7 22.1 19 20.5 19H18.5" stroke="#09090B" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <span class="wordmark">VigilHook</span>
+        <span class="health-pill" [class.online]="apiOnline()" [class.offline]="!apiOnline()">
+          <span class="health-dot"></span>
+          {{ apiOnline() ? 'API Connected' : 'Offline' }}
+        </span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary Views">
+        <button
+          type="button"
+          class="nav-tab"
+          [class.active]="activeTab() === 'inspector'"
+          (click)="setTab('inspector')"
+        >
+          DLQ Inspector
+          <span class="tab-badge amber">{{ stats().pendingDlqRepairs }}</span>
+        </button>
+        <button
+          type="button"
+          class="nav-tab"
+          [class.active]="activeTab() === 'audit'"
+          (click)="setTab('audit')"
+        >
+          Traffic &amp; Audit Log
+        </button>
+        <button
+          type="button"
+          class="nav-tab"
+          [class.active]="activeTab() === 'schemas'"
+          (click)="setTab('schemas')"
+        >
+          Integration Sources
+          <span class="tab-badge">{{ parsedSchemas().length }}</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="header-actions">
+      <button class="btn btn-secondary" type="button" (click)="simulateNextDrift()">
+        + Simulate Drift
+      </button>
+      <button class="btn btn-secondary" type="button" (click)="testAutoHeal()">
+        ⚡ Test Auto-Heal
+      </button>
+      <button class="btn btn-indigo" type="button" (click)="customModalOpen.set(true)">
+        Send Webhook
+        <kbd class="btn-kbd">⌘K</kbd>
+      </button>
+    </div>
+  </header>
+
+  <!-- Compact 4-Column Telemetry Strip -->
+  <section class="telemetry-strip" aria-label="Gateway Telemetry">
+    <div class="telemetry-cell">
+      <div class="telemetry-content">
+        <span class="telemetry-label">INGESTED</span>
+        <div class="telemetry-main">
+          <strong class="telemetry-value">{{ stats().totalWebhooks }}</strong>
+          <span class="delta-emerald">+14.2%</span>
+        </div>
+      </div>
+      <div class="sparkline" aria-hidden="true">
+        <span style="height: 28%"></span>
+        <span style="height: 44%"></span>
+        <span style="height: 36%"></span>
+        <span style="height: 62%"></span>
+        <span style="height: 78%"></span>
+        <span style="height: 100%"></span>
+      </div>
+    </div>
+
+    <div class="telemetry-cell">
+      <div class="telemetry-content">
+        <span class="telemetry-label">AUTO-HEAL RATE</span>
+        <div class="telemetry-main">
+          <strong class="telemetry-value">{{ stats().autoHealedPercent | number:'1.0-1' }}%</strong>
+          <span class="telemetry-sub">0 LLM tokens</span>
+        </div>
+      </div>
+      <span class="pill-emerald">{{ activeRulesCount() }} Rules Active</span>
+    </div>
+
+    <div class="telemetry-cell">
+      <div class="telemetry-content">
+        <span class="telemetry-label">QUARANTINED (DLQ)</span>
+        <div class="telemetry-main">
+          <strong class="telemetry-value amber">{{ stats().pendingDlqRepairs }}</strong>
+          <span class="telemetry-sub">awaiting review</span>
+        </div>
+      </div>
+      <span class="pill-neutral">PII Redacted</span>
+    </div>
+
+    <div class="telemetry-cell">
+      <div class="telemetry-content">
+        <span class="telemetry-label">AVG LATENCY</span>
+        <div class="telemetry-main">
+          <strong class="telemetry-value">{{ stats().avgLatencyMs | number:'1.0-1' }} <span class="unit">ms</span></strong>
+          <span class="telemetry-sub">Async</span>
+        </div>
+      </div>
+      <span class="pill-neutral">AES-256 Vault</span>
+    </div>
+  </section>
+
+  <!-- TAB 1: Precision Master-Detail Diff Workbench -->
+  @if (activeTab() === 'inspector') {
+    <section class="workbench">
+      <!-- Left Quarantined Queue -->
+      <aside class="queue-pane">
+        <div class="queue-header">
+          <div class="queue-title-wrap">
+            <span class="queue-title">Quarantined Queue</span>
+            <span class="tab-badge">{{ dlqEvents().length }}</span>
+          </div>
+          <span class="kbd-hint"><kbd>J</kbd> <kbd>K</kbd> navigate</span>
+        </div>
+
+        @if (dlqEvents().length === 0) {
+          <div class="empty-queue">
+            <p>Queue is clear.</p>
+            <span>Click <strong>+ Simulate Drift</strong> or <strong>Send Webhook</strong> above.</span>
+          </div>
+        } @else {
+          <ul class="queue-list">
+            @for (ev of dlqEvents(); track ev.id) {
+              <li
+                class="queue-row"
+                [class.active]="selectedEvent()?.id === ev.id"
+                (click)="selectEvent(ev.id)"
+              >
+                <div class="row-top">
+                  <div class="row-id-wrap">
+                    <span class="row-vendor">{{ ev.sourceName }}</span>
+                    <span class="row-short-id">{{ shortEventId(ev.id) }}</span>
+                  </div>
+                  <span class="row-time">{{ ev.createdAt | date:'HH:mm:ss' }}</span>
+                </div>
+                <div class="row-error">{{ ev.errorReason ?? 'Schema drift detected' }}</div>
+                <div class="row-status">
+                  @if (ev.repairProposal) {
+                    <span class="status-text emerald">● AI Proposal Ready ({{ (ev.repairProposal.confidenceScore * 100) | number:'1.0-0' }}%)</span>
+                  } @else if (ev.repairError) {
+                    <span class="status-text rose">✕ AI Repair Failed</span>
+                  } @else {
+                    <span class="status-text amber">◌ Analyzing in DLQ...</span>
+                  }
+                </div>
+              </li>
+            }
+          </ul>
+        }
+      </aside>
+
+      <!-- Right Split-Pane Diff Inspector -->
+      <main class="inspector-pane">
+        @if (selectedEvent(); as ev) {
+          <div class="inspector-top">
+            <div class="inspector-title-block">
+              <div class="inspector-line-1">
+                <strong class="vendor-heading">{{ ev.sourceName }}</strong>
+                <span class="dot-sep">·</span>
+                <span class="short-id">{{ shortEventId(ev.id) }}</span>
+                <span class="vault-pill">
+                  <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                  Zero-PII + AES-256 Vault
+                </span>
+              </div>
+              <div class="inspector-line-2">
+                <span>Idempotency: <code>{{ ev.idempotencyKey }}</code></span>
+                <span class="dot-sep">•</span>
+                <span class="drift-reason">{{ ev.errorReason ?? 'Schema drift detected' }}</span>
+              </div>
+            </div>
+
+            <div class="segmented-toggle" role="tablist" aria-label="Inspector View Mode">
+              <button
+                type="button"
+                class="seg-btn"
+                [class.active]="inspectorViewMode() === 'diff'"
+                (click)="inspectorViewMode.set('diff')"
+              >
+                Split Diff
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                [class.active]="inspectorViewMode() === 'rule'"
+                (click)="inspectorViewMode.set('rule')"
+              >
+                Mapping Rule
+              </button>
+            </div>
+          </div>
+
+          <!-- Compact AI Diagnosis Strip -->
+          @if (ev.repairProposal; as proposal) {
+            <div class="diagnosis-strip">
+              <div class="diagnosis-row">
+                <div class="diagnosis-left">
+                  <span
+                    class="confidence-pill"
+                    [class.high]="confidencePercent() >= 85"
+                    [class.medium]="confidencePercent() >= 60 && confidencePercent() < 85"
+                    [class.low]="confidencePercent() < 60"
+                  >
+                    {{ confidencePercent() }}% Confidence
+                  </span>
+                  <span class="diagnosis-text">{{ proposal.explanation }}</span>
+                </div>
+                @if (mappingChips().length > 0) {
+                  <div class="mapping-chips">
+                    @for (chip of mappingChips(); track chip.from) {
+                      <span class="mapping-chip">
+                        <code>{{ chip.from }}</code>
+                        <span class="arrow">→</span>
+                        <code class="target">{{ chip.to }}</code>
+                      </span>
+                    }
+                  </div>
+                }
+              </div>
+            </div>
+          } @else if (ev.repairError) {
+            <div class="diagnosis-strip error">
+              <div class="diagnosis-row">
+                <div class="diagnosis-left">
+                  <span class="confidence-pill low">AI Repair Failed</span>
+                  <span class="diagnosis-text rose">{{ ev.repairError }}</span>
+                </div>
+                <button
+                  class="btn btn-rose"
+                  type="button"
+                  [disabled]="isRetrying()"
+                  (click)="retryRepair(ev.id)"
+                >
+                  {{ isRetrying() ? 'Retrying...' : 'Retry AI Analysis' }}
+                </button>
+              </div>
+            </div>
+          } @else {
+            <div class="diagnosis-strip analyzing">
+              <div class="diagnosis-row">
+                <div class="diagnosis-left">
+                  <span class="confidence-pill medium">◌ Analyzing</span>
+                  <span class="diagnosis-text">Running <code>DlqWorker</code> and deterministic key verification...</span>
+                </div>
+              </div>
+            </div>
+          }
+
+          <!-- Split Diff vs Mapping Rule View -->
+          @if (inspectorViewMode() === 'diff') {
+            <div class="diff-split">
+              <div class="code-pane">
+                <div class="code-header">
+                  <span class="code-title">REDACTED RAW PAYLOAD</span>
+                  <span class="pane-tag amber">Schema Drift</span>
+                </div>
+                <div class="code-body">
+                  @for (row of diffRows(); track row.lineNumber) {
+                    <div class="code-line" [class.diff-removed]="row.rawChanged">
+                      <span class="ln">{{ row.lineNumber }}</span>
+                      <span class="gutter">{{ row.rawChanged ? '-' : ' ' }}</span>
+                      <code>{{ row.rawLine }}</code>
+                    </div>
+                  }
+                </div>
+              </div>
+
+              <div class="code-pane">
+                <div class="code-header">
+                  <span class="code-title">AI-REPAIRED PREVIEW</span>
+                  <span class="pane-tag emerald">Schema Valid</span>
+                </div>
+                <div class="code-body">
+                  @for (row of diffRows(); track row.lineNumber) {
+                    <div class="code-line" [class.diff-added]="row.repairedChanged">
+                      <span class="ln">{{ row.lineNumber }}</span>
+                      <span class="gutter">{{ row.repairedChanged ? '+' : ' ' }}</span>
+                      <code>{{ row.repairedLine }}</code>
+                    </div>
+                  }
+                </div>
+              </div>
+            </div>
+          } @else {
+            <div class="code-pane rule-pane">
+              <div class="code-header">
+                <span class="code-title">INTEGRATIONSCHEMA.MAPPINGRULESJSON PATCH</span>
+                <span class="pane-tag indigo">0-Token Auto-Heal Rule</span>
+              </div>
+              <pre class="rule-pre">{{ formattedMappingRuleJson() }}</pre>
+            </div>
+          }
+
+          <!-- Bottom Action Footer -->
+          <div class="workbench-footer">
+            <label class="promote-check">
+              <input type="checkbox" [checked]="promoteRule()" (change)="togglePromoteRule($event)" />
+              <span>Promote mapping rule to <code>IntegrationSchema</code> (auto-heal future events at 0 LLM cost)</span>
+            </label>
+
+            <div class="footer-actions">
+              <button
+                class="btn btn-secondary"
+                type="button"
+                (click)="copyJson(inspectorViewMode() === 'diff' ? formattedRepairedJson() : formattedMappingRuleJson(), 'JSON')"
+              >
+                Copy JSON
+              </button>
+              <button
+                class="btn btn-indigo"
+                type="button"
+                [disabled]="!ev.repairProposal || isReplaying()"
+                (click)="approveAndReplay()"
+              >
+                {{ isReplaying() ? 'Replaying...' : 'Approve & Replay ↗' }}
+              </button>
+            </div>
+          </div>
+        } @else {
+          <div class="empty-inspector">
+            Select an event from the Quarantined Queue or press <kbd>J</kbd> / <kbd>K</kbd> to inspect its Zero-PII diff.
+          </div>
+        }
+      </main>
+    </section>
+  }
+
+  <!-- TAB 2: Traffic & Audit Log -->
+  @if (activeTab() === 'audit') {
+    <section class="panel-surface">
+      <div class="panel-toolbar">
+        <div>
+          <h2>Traffic &amp; Audit Log</h2>
+          <p class="panel-sub">Latest 50 webhook ingestion events across all statuses</p>
+        </div>
+        <div class="filter-group">
+          <button type="button" class="filter-btn" [class.active]="auditFilter() === 'All'" (click)="auditFilter.set('All')">All</button>
+          <button type="button" class="filter-btn" [class.active]="auditFilter() === 'Processed'" (click)="auditFilter.set('Processed')">Processed</button>
+          <button type="button" class="filter-btn" [class.active]="auditFilter() === 'Failed_SchemaDrift'" (click)="auditFilter.set('Failed_SchemaDrift')">Failed_SchemaDrift</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Source</th>
+              <th>Status</th>
+              <th>Downstream</th>
+              <th>Idempotency Key</th>
+              <th>Latency</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (item of filteredAuditEvents(); track item.id) {
+              <tr>
+                <td class="mono">{{ item.createdAt | date:'HH:mm:ss' }}</td>
+                <td><span class="source-pill">{{ item.sourceName }}</span></td>
+                <td>
+                  <span
+                    class="status-pill"
+                    [class.emerald]="item.status === 'Processed'"
+                    [class.rose]="item.status === 'Failed_SchemaDrift'"
+                  >
+                    {{ item.status }}
+                  </span>
+                  @if (item.isAutoHealed) {
+                    <span class="micro-badge indigo">Auto-Healed</span>
+                  }
+                </td>
+                <td>
+                  @if (item.downstreamStatusCode !== null) {
+                    <span
+                      class="mono http-code"
+                      [class.emerald]="item.downstreamStatusCode >= 200 && item.downstreamStatusCode < 300"
+                      [class.rose]="item.downstreamStatusCode >= 400"
+                    >
+                      {{ item.downstreamStatusCode }}
+                    </span>
+                  } @else {
+                    <span class="muted">—</span>
+                  }
+                </td>
+                <td class="mono muted">{{ item.idempotencyKey }}</td>
+                <td class="mono">
+                  @if (item.latencyMs !== null) {
+                    {{ item.latencyMs | number:'1.1-1' }} ms
+                  } @else {
+                    —
+                  }
+                </td>
+                <td class="details-cell">{{ item.errorReason ?? 'Schema valid' }}</td>
+              </tr>
+            } @empty {
+              <tr>
+                <td colspan="7" class="empty-row">No webhook events match the selected filter.</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+  }
+
+  <!-- TAB 3: Integration Sources -->
+  @if (activeTab() === 'schemas') {
+    <div class="sources-header">
+      <div>
+        <h2>Integration Sources</h2>
+        <p class="panel-sub">Dynamic vendor schemas, downstream forwarding targets, and promoted auto-heal rules</p>
+      </div>
+      <button type="button" class="btn btn-indigo" (click)="sourceFormError.set(null); sourceModalOpen.set(true)">
+        + New Integration Source
+      </button>
+    </div>
+
+    <section class="schemas-grid">
+      @for (schema of parsedSchemas(); track schema.id) {
+        <article class="schema-card">
+          <div class="schema-top">
+            <div>
+              <h3>{{ schema.sourceName }}</h3>
+              <p class="mono muted">{{ schema.id }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              [disabled]="schema.mappingRules.length === 0"
+              (click)="resetRules(schema.sourceName)"
+            >
+              Reset Learned Rules
+            </button>
+          </div>
+
+          <div class="schema-block">
+            <span class="block-label">Downstream Target URL</span>
+            @if (schema.targetUrl) {
+              <code class="target-url">{{ schema.targetUrl }}</code>
+            } @else {
+              <span class="muted-note">Local vault only (no forwarding TargetUrl)</span>
+            }
+          </div>
+
+          <div class="schema-block">
+            <span class="block-label">Required Fields</span>
+            <div class="pill-row">
+              @for (field of schema.requiredFields; track field) {
+                <span class="field-pill">{{ field }}</span>
+              }
+            </div>
+          </div>
+
+          <div class="schema-block">
+            <span class="block-label">Promoted Auto-Heal Rules</span>
+            @if (schema.mappingRules.length === 0) {
+              <p class="muted-note">No learned rules yet. Approve a DLQ proposal to promote a mapping rule.</p>
+            } @else {
+              <div class="mapping-chips">
+                @for (rule of schema.mappingRules; track rule.from) {
+                  <span class="mapping-chip">
+                    <code>{{ rule.from }}</code>
+                    <span class="arrow">→</span>
+                    <code class="target">{{ rule.to }}</code>
+                  </span>
+                }
+              </div>
+            }
+          </div>
+        </article>
+      }
+    </section>
+  }
+
+  @if (customModalOpen()) {
+    <app-payload-modal
+      [schemas]="parsedSchemas()"
+      (closed)="customModalOpen.set(false)"
+      (submitted)="submitCustomWebhook($event)"
+    />
+  }
+
+  @if (sourceModalOpen()) {
+    <app-schema-modal
+      [saving]="isCreatingSource()"
+      [serverError]="sourceFormError()"
+      (closed)="sourceModalOpen.set(false)"
+      (submitted)="submitNewSource($event)"
+    />
+  }
+
+  <!-- Bottom-Right Toast Notifications -->
+  <div class="toast-stack" aria-live="polite">
+    @for (toast of toasts(); track toast.id) {
+      <div class="toast" [class]="toast.kind">
+        <div class="toast-body">
+          <strong>{{ toast.title }}</strong>
+          <span>{{ toast.detail }}</span>
+        </div>
+        <button type="button" class="toast-close" (click)="dismissToast(toast.id)">×</button>
+      </div>
+    }
+  </div>
+</div>
