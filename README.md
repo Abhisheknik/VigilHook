@@ -1,59 +1,68 @@
-# VigilHook
-
-**Zero-PII Self-Healing Webhook Gateway & Dead-Letter Queue (DLQ) Observability Console**
-
-VigilHook decouples high-throughput webhook ingestion from AI-powered schema-drift repair—ensuring customer PII never leaves your trust boundary while broken vendor payloads are automatically diagnosed, verified, and replayed.
-
----
-
-## Key Capabilities
-
-- **Fast Schema-Validated Ingestion (`POST /api/webhooks/{source}`)**:
-  - Checks `X-Idempotency-Key` / `Idempotency-Key` to prevent duplicate processing.
-  - Validates incoming JSON against `IntegrationSchema.RequiredFieldsJson` and previously learned `MappingRulesJson`.
-  - Valid/auto-healed payloads are forwarded to `TargetUrl` (if configured) and return `200 OK` immediately.
-  - Drifted payloads return `202 Accepted` and enqueue `WebhookEvent.Id` into a bounded `Channel<Guid>`.
-
-- **Zero-PII Deterministic Sanitizer (`IPiiSanitizer` / `PiiSanitizer`)**:
-  - Traverses JSON via `System.Text.Json.Nodes.JsonNode`, preserving exact keys, nesting, and types while redacting sensitive data before storage or LLM analysis:
-    - Email values (`@`) → `"[REDACTED_EMAIL]"`
-    - Sensitive keys (`name`, `phone`, `mobile`, `ssn`, `pan`, `aadhaar`, `address`, `token`, `secret`, `password`, `account`) → `"[REDACTED_PII]"`
-    - Other non-ID strings → `"STR_<len>_CHARS"` (safe metadata like `event_type`, `status`, `deal_stage`, `job_code`, `currency` remains readable).
-
-- **AES-256 Encrypted Replay Vault (`IDataProtectionProvider`)**:
-  - Original unredacted drifted payloads are encrypted via `WebhookGuard.ReplayVault.v1` into `WebhookEvent.EncryptedRawPayload`.
-  - On `POST /api/webhooks/{id}/approve-and-replay`, the vault payload is decrypted in memory, transformed with the approved mapping, forwarded to `TargetUrl`, and immediately purged (`EncryptedRawPayload = null`).
-
-- **Async DLQ Worker & Multi-Provider LLM Repair (`DlqWorker`, `ILlmService`)**:
-  - `DlqWorker` (`BackgroundService`) consumes `ChannelReader<Guid>` continuously.
-  - Supports **Ollama** (`http://localhost:11434`, `qwen2.5:7b`), **Groq** (`qwen/qwen3-32b`), and **OpenRouter** (`openrouter/free`) via `LlmProvider` in `appsettings.json`.
-  - **Deterministic Verification Layer**: `JsonDocument` verifies every mapped source key exists in `RawPayloadJson` and every target key exists in `ExpectedFields`—rejecting and retrying once if an LLM hallucinates a key.
-
-- **Angular 19 Observability Console (`webhook-guard-ui`)**:
-  - Built with Angular 19 standalone components, `signal()` / `computed()`, and auto-polling via RxJS `interval(1500)`.
-  - **DLQ Inspector**: `PII Redacted • AES-256 Vault Protected` badge, AI Diagnosis Card, line-by-line JSON diff (`-` / `+` gutters), `Copy JSON`, `Retry AI Analysis`, and `Approve & Replay` (with rule promotion).
-  - **Traffic & Audit Log**: Filterable table (`All`, `Processed`, `Failed_SchemaDrift`) with latency (`ms`), downstream HTTP status pills, and `Auto-Healed` badges.
-  - **Integration Sources**: Register dynamic vendors (`POST /api/webhooks/schemas`), inspect promoted rules, and reset learned rules (`POST /api/webhooks/schemas/{source}/reset-rules`).
+<div align="center">
+  <h1>VigilHook</h1>
+  <p><strong>Zero-PII, Self-Healing Webhook Gateway & Dead-Letter Queue (DLQ) Observability Console</strong></p>
+  <p>
+    <a href="https://vigilhook.vercel.app"><strong>Live Console</strong></a> •
+    <a href="https://vigilhook-api.onrender.com/api/webhooks/dashboard"><strong>Live API Telemetry</strong></a> •
+    <a href="#architecture"><strong>Architecture</strong></a> •
+    <a href="#why-vigilhook"><strong>Why VigilHook</strong></a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet" alt=".NET 9" />
+    <img src="https://img.shields.io/badge/Angular-19-DD0031?style=flat-square&logo=angular" alt="Angular 19" />
+    <img src="https://img.shields.io/badge/PostgreSQL-Neon-336791?style=flat-square&logo=postgresql" alt="PostgreSQL" />
+    <img src="https://img.shields.io/badge/Security-Zero--PII%20%7C%20AES--256-10B981?style=flat-square" alt="Zero-PII & AES-256" />
+  </p>
+</div>
 
 ---
 
-## Local Development
+## Overview
 
-### 1. Backend (`WebhookGuard.Api`)
-```powershell
-dotnet run --project WebhookGuard.Api --launch-profile https
-```
-- API listens on `http://localhost:5129` and `https://localhost:7283`.
-- OpenAPI spec (Development): `http://localhost:5129/openapi/v1.json`.
-- If using OpenRouter or Groq, configure your API key via User Secrets:
-  ```powershell
-  dotnet user-secrets --project WebhookGuard.Api init
-  dotnet user-secrets --project WebhookGuard.Api set "OpenRouter:ApiKey" "<your-key>"
-  ```
+**VigilHook** sits as an intelligent reverse-proxy gateway between third-party webhook providers (Workday, HubSpot, Razorpay, Stripe) and your internal backend services.
 
-### 2. Frontend (`webhook-guard-ui`)
-```powershell
-cd webhook-guard-ui
-npm start
-```
-- Console opens at `http://localhost:4200/`.
+Instead of letting silent upstream payload changes (`"email"` renamed to `"candidate_email"`) drop events or flood your backend with `400/422` errors, VigilHook quarantines schema drift asynchronously (`202 Accepted`), redacts PII before storage or LLM inference, proposes deterministic JSON key mappings, and promotes human-approved fixes into **zero-token, sub-millisecond auto-healing rules**.
+
+> **Live Demo Note:** The hosted preview runs on free-tier infrastructure (Render + Neon + Vercel). The first API request after 15 minutes of inactivity may take ~50 seconds for container cold start.
+
+---
+
+## Why VigilHook
+
+Commercial webhook gateways focus on transport retries, leaving schema changes and PII compliance to manual developer glue code.
+
+| Capability | Hookdeck / Svix / Convoy | **VigilHook** |
+| :--- | :--- | :--- |
+| **Schema Drift Handling** | Manual JavaScript transformation scripts written and maintained per vendor by hand. | **Autonomous AI-Assisted Repair:** Detects missing/renamed keys, proposes validated JSON mapping patches, and promotes approved rules to C# auto-healing. |
+| **PII & Data Privacy** | Full raw payloads and customer emails stored in plaintext gateway logs for 3–30 days. | **Zero-PII by Design:** `PiiSanitizer` masks emails, phones, and IDs (`[REDACTED_EMAIL]`) *before* DB persistence or LLM calls. |
+| **Replay Vault Security** | Replays directly from unencrypted historical payload logs. | **Ephemeral AES-256 Vault:** Raw payloads are encrypted via ASP.NET Core Data Protection (`EncryptedRawPayload`) and **auto-purged immediately** after replay. |
+| **Ongoing AI Latency & Cost** | N/A (or per-event LLM proxy overhead). | **One-Time Learning:** AI runs *once* on unseen drift; after one approval, future traffic heals deterministically in C# (`<1ms`, **0 LLM tokens**). |
+| **Deployment Footprint** | SaaS lock-in or heavy multi-service self-hosted clusters. | Single-container **.NET 9 + Angular 19** stack supporting **Neon PostgreSQL**, **SQLite**, and pluggable LLMs (**Ollama**, **OpenRouter**, **Groq**). |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Vendor["External Vendor<br/>(Workday / HubSpot / Razorpay)"] -->|"POST /api/webhooks/{source}"| Ingress["VigilHook Ingress Edge<br/>(.NET 9 Web API)"]
+
+    subgraph Security["Zero-PII & Security Boundary"]
+        Ingress --> Idem["Idempotency Guard"]
+        Idem --> Sanitizer["PiiSanitizer<br/>([REDACTED_EMAIL])"]
+        Idem --> Vault["AES-256 Replay Vault<br/>(EncryptedRawPayload)"]
+    end
+
+    Sanitizer --> Validator{"Contract & Rule Engine<br/>(IntegrationSchema)"}
+
+    Validator -->|"Valid or Known Rule<br/>(200 OK • 0 LLM tokens)"| Forwarder["Downstream HTTP Forwarder"]
+    Forwarder --> Target["Your Backend API<br/>(TargetUrl)"]
+
+    Validator -->|"Unseen Schema Drift<br/>(202 Accepted)"| Channel["System.Threading.Channels<br/>Async DLQ Worker"]
+    Channel -->|"Redacted Shape Only"| LLM["Multi-Provider LLM<br/>(OpenRouter / Groq / Ollama)"]
+    LLM --> DB[("Neon PostgreSQL / SQLite")]
+    Vault --> DB
+
+    DB <--> UI["Obsidian Studio Console<br/>(Angular 19 Signals)"]
+    UI -->|"Approve & Replay ↗"| Replay["Decrypt → Patch → Forward<br/>→ Purge Vault & Promote Rule"]
+    Replay --> Target
