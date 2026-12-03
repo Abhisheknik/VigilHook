@@ -1,68 +1,125 @@
-<div align="center">
-  <h1>VigilHook</h1>
-  <p><strong>Zero-PII, Self-Healing Webhook Gateway & Dead-Letter Queue (DLQ) Observability Console</strong></p>
-  <p>
-    <a href="https://vigilhook.vercel.app"><strong>Live Console</strong></a> •
-    <a href="https://vigilhook-api.onrender.com/api/webhooks/dashboard"><strong>Live API Telemetry</strong></a> •
-    <a href="#architecture"><strong>Architecture</strong></a> •
-    <a href="#why-vigilhook"><strong>Why VigilHook</strong></a>
-  </p>
-  <p>
-    <img src="https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet" alt=".NET 9" />
-    <img src="https://img.shields.io/badge/Angular-19-DD0031?style=flat-square&logo=angular" alt="Angular 19" />
-    <img src="https://img.shields.io/badge/PostgreSQL-Neon-336791?style=flat-square&logo=postgresql" alt="PostgreSQL" />
-    <img src="https://img.shields.io/badge/Security-Zero--PII%20%7C%20AES--256-10B981?style=flat-square" alt="Zero-PII & AES-256" />
-  </p>
-</div>
+# VigilHook
 
----
+**Zero-PII Self-Healing Webhook Gateway & Dead-Letter Queue (DLQ) Observability Console**
 
-## Overview
+VigilHook decouples high-throughput webhook ingestion from AI-powered schema-drift repair. When an upstream vendor silently renames a JSON field, VigilHook quarantines the event, strips all customer PII before any LLM call, verifies the AI's proposed key mapping deterministically in C#, and lets engineers approve, replay, and promote the rule so future payloads auto-heal at **0 LLM cost**.
 
-**VigilHook** sits as an intelligent reverse-proxy gateway between third-party webhook providers (Workday, HubSpot, Razorpay, Stripe) and your internal backend services.
+### Live Demo
+- **Observability Console (Vercel):** https://vigilhook.vercel.app
+- **Live API Telemetry (Render):** https://vigilhook-api.onrender.com/api/webhooks/dashboard
 
-Instead of letting silent upstream payload changes (`"email"` renamed to `"candidate_email"`) drop events or flood your backend with `400/422` errors, VigilHook quarantines schema drift asynchronously (`202 Accepted`), redacts PII before storage or LLM inference, proposes deterministic JSON key mappings, and promotes human-approved fixes into **zero-token, sub-millisecond auto-healing rules**.
-
-> **Live Demo Note:** The hosted preview runs on free-tier infrastructure (Render + Neon + Vercel). The first API request after 15 minutes of inactivity may take ~50 seconds for container cold start.
-
----
-
-## Why VigilHook
-
-Commercial webhook gateways focus on transport retries, leaving schema changes and PII compliance to manual developer glue code.
-
-| Capability | Hookdeck / Svix / Convoy | **VigilHook** |
-| :--- | :--- | :--- |
-| **Schema Drift Handling** | Manual JavaScript transformation scripts written and maintained per vendor by hand. | **Autonomous AI-Assisted Repair:** Detects missing/renamed keys, proposes validated JSON mapping patches, and promotes approved rules to C# auto-healing. |
-| **PII & Data Privacy** | Full raw payloads and customer emails stored in plaintext gateway logs for 3–30 days. | **Zero-PII by Design:** `PiiSanitizer` masks emails, phones, and IDs (`[REDACTED_EMAIL]`) *before* DB persistence or LLM calls. |
-| **Replay Vault Security** | Replays directly from unencrypted historical payload logs. | **Ephemeral AES-256 Vault:** Raw payloads are encrypted via ASP.NET Core Data Protection (`EncryptedRawPayload`) and **auto-purged immediately** after replay. |
-| **Ongoing AI Latency & Cost** | N/A (or per-event LLM proxy overhead). | **One-Time Learning:** AI runs *once* on unseen drift; after one approval, future traffic heals deterministically in C# (`<1ms`, **0 LLM tokens**). |
-| **Deployment Footprint** | SaaS lock-in or heavy multi-service self-hosted clusters. | Single-container **.NET 9 + Angular 19** stack supporting **Neon PostgreSQL**, **SQLite**, and pluggable LLMs (**Ollama**, **OpenRouter**, **Groq**). |
+> **Note on Cold Starts:** The backend runs on Render's free tier and spins down after 15 minutes of inactivity. The first request after idle may take ~50 seconds to wake up; subsequent requests respond in milliseconds.
 
 ---
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Vendor["External Vendor<br/>(Workday / HubSpot / Razorpay)"] -->|"POST /api/webhooks/{source}"| Ingress["VigilHook Ingress Edge<br/>(.NET 9 Web API)"]
-
-    subgraph Security["Zero-PII & Security Boundary"]
-        Ingress --> Idem["Idempotency Guard"]
-        Idem --> Sanitizer["PiiSanitizer<br/>([REDACTED_EMAIL])"]
-        Idem --> Vault["AES-256 Replay Vault<br/>(EncryptedRawPayload)"]
+flowchart TD
+    subgraph S1["1. Ingress & Zero-PII Boundary"]
+        V["Vendor Webhook<br/>POST /api/webhooks/{source}"] --> ID["Idempotency Check<br/>(X-Idempotency-Key)"]
+        ID --> PII["PiiSanitizer<br/>[REDACTED_EMAIL] / [REDACTED_PII]"]
+        ID --> VAULT["AES-256 Data Protection<br/>Encrypt Raw Payload"]
     end
 
-    Sanitizer --> Validator{"Contract & Rule Engine<br/>(IntegrationSchema)"}
+    subgraph S2["2. Fast Path vs. Quarantine"]
+        PII --> VAL{"SchemaValidator<br/>(RequiredFields + MappingRules)"}
+        VAL -->|"Valid / Auto-Healed"| FAST["Forward to TargetUrl<br/>200 OK · 0 LLM Tokens"]
+        VAL -->|"Schema Drift"| DLQ["Save Failed_SchemaDrift<br/>202 Accepted → Channel&lt;Guid&gt;"]
+    end
 
-    Validator -->|"Valid or Known Rule<br/>(200 OK • 0 LLM tokens)"| Forwarder["Downstream HTTP Forwarder"]
-    Forwarder --> Target["Your Backend API<br/>(TargetUrl)"]
+    subgraph S3["3. Zero-PII AI Repair"]
+        DLQ --> WORKER["DlqWorker<br/>(BackgroundService)"]
+        WORKER -->|"Redacted JSON Only"| LLM["ILlmService<br/>(OpenRouter / Groq / Ollama)"]
+        LLM --> VERIFY["Deterministic JsonDocument Check<br/>Reject &amp; Retry on Hallucination"]
+        VERIFY --> PROP["Save RepairProposal"]
+    end
 
-    Validator -->|"Unseen Schema Drift<br/>(202 Accepted)"| Channel["System.Threading.Channels<br/>Async DLQ Worker"]
-    Channel -->|"Redacted Shape Only"| LLM["Multi-Provider LLM<br/>(OpenRouter / Groq / Ollama)"]
-    LLM --> DB[("Neon PostgreSQL / SQLite")]
-    Vault --> DB
+    subgraph S4["4. One-Click Approval & Auto-Heal"]
+        PROP --> UI["Angular 19 Split Diff<br/>(Approve &amp; Replay)"]
+        UI --> REPLAY["Decrypt Vault → Patch Keys<br/>Forward to TargetUrl"]
+        REPLAY --> PURGE["Purge Vault (null)<br/>Promote Rule to IntegrationSchema"]
+    end
+```
 
-    DB <--> UI["Obsidian Studio Console<br/>(Angular 19 Signals)"]
-    UI -->|"Approve & Replay ↗"| Replay["Decrypt → Patch → Forward<br/>→ Purge Vault & Promote Rule"]
-    Replay --> Target
+### How It Works
+1. **Ingress & Zero-PII Boundary:** Every incoming `POST /api/webhooks/{source}` passes an idempotency check. `PiiSanitizer` redacts emails, phones, names, and secrets (`[REDACTED_EMAIL]`, `[REDACTED_PII]`) for logs and AI analysis, while `IDataProtectionProvider` encrypts the original payload with AES-256 for safe replay.
+2. **Fast Path vs. Quarantine:** Valid payloads (and payloads matching previously learned rules) forward immediately to `TargetUrl` with `200 OK` and **0 LLM tokens**. Unseen schema drift returns `202 Accepted` in milliseconds and enqueues `WebhookEvent.Id` into a bounded `System.Threading.Channels.Channel<Guid>`.
+3. **Zero-PII AI Repair:** `DlqWorker` sends only the redacted JSON shape to OpenRouter, Groq, or local Ollama, then runs a deterministic `JsonDocument` check to verify every mapped key exists in the raw payload and expected schema.
+4. **One-Click Approval & Auto-Heal:** Engineers inspect the line-by-line Split Diff in the Angular 19 console and click **Approve & Replay**—VigilHook decrypts the vault payload in memory, applies the mapping, forwards to `TargetUrl`, purges `EncryptedRawPayload = null`, and promotes the rule so future events auto-heal in `< 1 ms`.
+
+---
+
+## Why VigilHook?
+
+| Capability | VigilHook | Hookdeck / Svix / Convoy |
+| :--- | :--- | :--- |
+| **Schema Drift Handling** | AI-diagnosed key mapping + deterministic C# verification + one-click replay | Manual payload inspection, code deploy, and manual DLQ retry |
+| **PII Privacy** | Zero-PII guarantee: deterministic `JsonNode` redaction before storage or LLM calls | Full raw payloads stored in gateway logs & dashboards |
+| **Replay Vault Security** | AES-256 (`IDataProtectionProvider`) encrypted payload purged (`null`) on replay | Plaintext payload retention for replay window |
+| **Ongoing AI Cost / Latency** | **0 LLM tokens** & `< 1 ms` after first rule promotion to `IntegrationSchema` | N/A (no autonomous schema healing) |
+| **Deployment Footprint** | Single .NET 9 Web API + Angular 19 SPA (SQLite locally, Neon PostgreSQL + Render/Vercel in cloud) | Multi-service broker / managed SaaS |
+
+---
+
+## Local Installation & Setup
+
+### Prerequisites
+- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
+- [Node.js 20+](https://nodejs.org/) & npm
+
+### 1. Backend (`WebhookGuard.Api` on `http://localhost:5129`)
+By default, `WebhookGuard.Api` uses local **SQLite** (`webhookguard.db`) with zero external database setup required.
+
+```powershell
+# From the repository root
+dotnet run --project WebhookGuard.Api
+```
+
+**Optional Configuration:**
+- **Neon / PostgreSQL:** Set `DATABASE_URL` in `.env.local` (or `ConnectionStrings:DefaultConnection`), and `Program.cs` will automatically switch to `UseNpgsql(...)`.
+- **LLM Provider (`OpenRouter` / `Groq` / `Ollama`):**
+  ```powershell
+  dotnet user-secrets --project WebhookGuard.Api init
+  dotnet user-secrets --project WebhookGuard.Api set "OpenRouter:ApiKey" "<your-openrouter-api-key>"
+  ```
+  *(Or set `"LlmProvider": "Ollama"` in `WebhookGuard.Api/appsettings.Development.json` to use local Ollama at `http://localhost:11434`.)*
+
+### 2. Frontend (`webhook-guard-ui` on `http://localhost:4200`)
+```powershell
+cd webhook-guard-ui
+npm install
+npm start
+```
+Open `http://localhost:4200` in your browser.
+
+---
+
+## 3-Minute End-to-End Test Walkthrough
+
+The API seeds `Workday` (`["candidate_id", "email", "job_code"]`) and `HubSpot` (`["contact_id", "email", "deal_stage"]`) schemas automatically at startup.
+
+### Step 1: Send a Valid Payload (`200 OK`)
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:5129/api/webhooks/Workday" `
+  -Headers @{ "X-Idempotency-Key" = "wd-valid-001" } `
+  -ContentType "application/json" `
+  -Body '{"candidate_id":"WD-1001","email":"jane.doe@example.com","job_code":"ENG-101","event_type":"candidate.hired"}'
+```
+Expected: `200 OK` with `status: "Processed"`.
+
+### Step 2: Trigger Schema Drift (`202 Accepted` → DLQ)
+Simulate Workday renaming `email` to `candidate_email` (or click **+ Simulate Drift** in the UI):
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:5129/api/webhooks/Workday" `
+  -Headers @{ "X-Idempotency-Key" = "wd-drift-001" } `
+  -ContentType "application/json" `
+  -Body '{"candidate_id":"WD-1002","candidate_email":"alex.rivera@example.com","candidate_name":"Alex Rivera","job_code":"ENG-SR-402","event_type":"candidate.hired"}'
+```
+Expected: `202 Accepted` with `status: "Failed_SchemaDrift"`.
+
+### Step 3: Inspect, Approve & Auto-Heal
+1. In the **DLQ Inspector** tab (`http://localhost:4200`), notice `candidate_email` is redacted to `"[REDACTED_EMAIL]"` and `candidate_name` to `"[REDACTED_PII]"`.
+2. Review the AI's `candidate_email → email` mapping chip and side-by-side Split Diff.
+3. Keep **Promote mapping rule to IntegrationSchema** checked and click **Approve & Replay ↗**.
+4. Re-send a drifted payload with `candidate_email` (or click **+ Simulate Drift** again)—it now returns `200 OK` immediately and shows as **Auto-Healed** in the **Traffic & Audit Log** with **0 LLM tokens** used.
