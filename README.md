@@ -71,39 +71,70 @@ When an upstream vendor updates an API version and renames `"email"` to `"candid
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    subgraph S1["1 · Edge Ingress & Zero-PII Boundary"]
-        V["External Producer<br/>POST /api/webhooks/{source}"] --> ID["Idempotency Guard<br/>(X-Idempotency-Key)"]
-        ID --> PII["PiiSanitizer<br/>[REDACTED_EMAIL] · [REDACTED_PII]"]
-        ID --> VAULT["AES-256 Replay Vault<br/>(IDataProtectionProvider)"]
-    end
+### System Blueprint & Trust Boundaries
 
-    subgraph S2["2 · Deterministic Fast Path vs. Quarantine"]
-        PII --> VAL{"Contract & Rule Engine<br/>(RequiredFields + MappingRules)"}
-        VAL -->|"Valid or Promoted Rule<br/>(< 1 ms · 0 LLM Tokens)"| FAST["Downstream Forwarder<br/>200 OK → TargetUrl"]
-        VAL -->|"Unseen Schema Drift"| DLQ["Quarantine Event<br/>202 Accepted → Channel<Guid>"]
-    end
-
-    subgraph S3["3 · Zero-PII AI Diagnosis"]
-        DLQ --> WORKER["Bounded Channel Worker<br/>(DlqWorker)"]
-        WORKER -->|"Redacted Shape Only"| LLM["Pluggable LLM Engine<br/>(OpenRouter / Groq / Ollama)"]
-        LLM --> VERIFY["Deterministic C# Verifier<br/>Rejects Hallucinated Keys"]
-        VERIFY --> PROP["RepairProposal"]
-    end
-
-    subgraph S4["4 · Human-in-the-Loop & Rule Promotion"]
-        PROP --> UI["Obsidian Studio Console<br/>(Angular 19 Signals Split Diff)"]
-        UI --> REPLAY["Decrypt Vault → Patch JSON<br/>Deliver to TargetUrl"]
-        REPLAY --> PURGE["Purge Vault (null)<br/>Promote Rule to IntegrationSchema"]
-    end
+```text
+  EXTERNAL PRODUCER                    VIGILHOOK EDGE GATEWAY (.NET 9)                       YOUR BACKEND
+ ┌──────────────────┐      ┌─────────────────────────────────────────────────────┐      ┌──────────────────┐
+ │ Workday / Stripe │      │  1. INGRESS & ZERO-PII BOUNDARY                     │      │  Internal API    │
+ │ POST /webhooks/  ├─────►│  • X-Idempotency-Key deduplication                  │      │  (TargetUrl)     │
+ │      {source}    │      │  • PiiSanitizer ──► [REDACTED_EMAIL] / [REDACTED]   │      └────────▲─────────┘
+ └──────────────────┘      │  • DataProtection ─► AES-256 Encrypted Replay Vault │               │
+                           └──────────────────────────┬──────────────────────────┘               │
+                                                      │                                          │
+                                       ┌──────────────▼──────────────┐                           │
+                                       │  2. CONTRACT & RULE ENGINE  │                           │
+                                       │  (Required + MappingRules)  │                           │
+                                       └──────┬───────────────┬──────┘                           │
+                                              │               │                                  │
+                     ┌─ VALID / KNOWN RULE ───┘               └─── UNSEEN DRIFT ──┐              │
+                     ▼                                                            ▼              │
+      ┌─────────────────────────────┐                              ┌─────────────────────────────┐
+      │  FAST PATH (< 1 ms)         │                              │  QUARANTINE (202 Accepted)  │
+      │  • Deterministic C# patch   │                              │  • Bounded Channel<Guid>    │
+      │  • 0 LLM tokens consumed    ├──────────────────────────────┼──► 200 OK Delivered ────────┘
+      └─────────────────────────────┘                              └──────────────┬──────────────┘
+                                                                                  │
+  OBSIDIAN STUDIO (ANGULAR 19)                                     ┌──────────────▼──────────────┐
+ ┌─────────────────────────────┐                                   │  3. ZERO-PII AI DIAGNOSIS   │
+ │  4. HUMAN-IN-THE-LOOP       │   ┌───────────────────────────┐   │  • Redacted JSON shape only │
+ │  • Side-by-side Split Diff  │◄──┤  Neon Postgres / SQLite   │◄──┤  • OpenRouter / Groq/Ollama │
+ │  • Click [Approve & Replay] │   │  (Redacted Logs + Vault)  │   │  • C# JsonDocument check    │
+ └──────────────┬──────────────┘   └─────────────▲─────────────┘   └─────────────────────────────┘
+                │                                │
+                └─► Decrypt Vault ─► Patch & Deliver ─► Purge Vault (null) ─► Promote Rule ──────┘
 ```
 
-### End-to-End Request Lifecycle
-1. **Edge Ingress & Zero-PII Boundary:** Every `POST /api/webhooks/{source}` checks `X-Idempotency-Key` to block duplicate vendor retries. `PiiSanitizer` strips emails, phones, names, and tokens into `[REDACTED_EMAIL]` / `[REDACTED_PII]` before disk writes, while `IDataProtectionProvider` encrypts the raw payload with AES-256 for replay.
-2. **Deterministic Fast Path vs. Quarantine:** Payloads matching `IntegrationSchema.RequiredFields` (or previously promoted `MappingRules`) forward straight to your backend `TargetUrl` (`200 OK`, **0 LLM tokens**). Unseen schema drift returns `202 Accepted` immediately and pushes `WebhookEvent.Id` into a bounded `System.Threading.Channels.Channel<Guid>`.
-3. **Zero-PII AI Diagnosis:** The background `DlqWorker` sends *only* the PII-redacted JSON structure to OpenRouter, Groq, or local Ollama, then runs a deterministic `JsonDocument` check to reject hallucinated field names before saving a `RepairProposal`.
-4. **One-Click Approval & Auto-Heal:** Engineers review the line-by-line Split Diff in the Angular 19 console and click **Approve & Replay ↗**. VigilHook decrypts the vault in memory, applies the key patch, forwards the intact event to `TargetUrl`, hard-purges the encrypted vault (`null`), and promotes the rule for instant `< 1 ms` auto-healing on all future traffic.
+### Runtime Sequence: From Drift to Zero-Token Auto-Heal
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant V as Vendor (Workday)
+    participant E as Edge Ingress (.NET 9)
+    participant S as Zero-PII & AES Vault
+    participant Q as DlqWorker + LLM
+    participant U as Operator (Angular 19)
+    participant B as Your Backend
+
+    Note over V,B: Phase 1 — Unseen Schema Drift ("email" renamed to "candidate_email")
+    V->>E: POST /api/webhooks/Workday (v2 payload)
+    E->>S: Redact PII for logs + Encrypt raw payload (AES-256)
+    E-->>V: 202 Accepted (Zero dropped events)
+    E->>Q: Enqueue EventId via Channel<Guid>
+    Q->>Q: Infer mapping on redacted shape + C# key verification
+    Q->>U: Surface RepairProposal (candidate_email → email)
+
+    Note over V,B: Phase 2 — One-Click Approval, Replay & Vault Purge
+    U->>E: Click "Approve & Replay"
+    E->>S: Decrypt vault in memory → Patch JSON → Purge vault (null)
+    E->>B: Deliver intact v1-compatible payload (200 OK)
+    E->>E: Promote mapping rule to IntegrationSchema
+
+    Note over V,B: Phase 3 — Autonomous Production Healing (< 1 ms, 0 LLM Tokens)
+    V->>E: Next drifted v2 webhook arrives
+    E->>B: Deterministic C# rule auto-heals & forwards (200 OK)
+```
 
 ---
 
@@ -129,7 +160,7 @@ flowchart TD
 
 ## Tech Stack & Architectural Decisions
 
-* **Backend (`.NET 9 Web API`, C# 13):** High-throughput minimal/controller pipeline with bounded `System.Threading.Channels` background workers decoupling HTTP acknowledgment from LLM latency.
+* **Backend (`.NET 9 Web API`, C# 13):** High-throughput controller pipeline with bounded `System.Threading.Channels` background workers decoupling HTTP acknowledgment from LLM latency.
 * **Dual-Provider Storage (`EF Core 9`):** Runs zero-config **SQLite** (`webhookguard.db`) locally and switches automatically to serverless **Neon PostgreSQL** (`Npgsql`) in cloud production via URI parsing.
 * **Security & Cryptography (`Microsoft.AspNetCore.DataProtection`):** AES-256 encryption at rest for raw replay payloads with immediate post-replay memory/column purging.
 * **Frontend (`Angular 19`, Standalone + Signals, RxJS):** **Obsidian Studio** high-contrast operator console featuring side-by-side diffs, keyboard shortcuts (`J`/`K`, `⌘K`), dynamic source onboarding, and live audit telemetry.
