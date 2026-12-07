@@ -22,11 +22,15 @@ builder.Services.AddDataProtection();
 
 var configuredOrigins = builder.Configuration.GetSection("AllowedOrigins").Get<string[]>() ?? [];
 var allowedOrigins = configuredOrigins
-    .Concat(["http://localhost:4200", "https://localhost:4200"])
     .Where(o => !string.IsNullOrWhiteSpace(o))
     .Select(o => o.Trim().TrimEnd('/'))
     .Distinct(StringComparer.OrdinalIgnoreCase)
     .ToArray();
+
+if (allowedOrigins.Length == 0)
+{
+    allowedOrigins = ["http://localhost:4200"];
+}
 
 builder.Services.AddCors(options =>
 {
@@ -118,7 +122,18 @@ using (var scope = app.Services.CreateScope())
     var db = scope.ServiceProvider.GetRequiredService<WebhookGuardDbContext>();
     db.Database.EnsureCreated();
 
-    if (!usePostgres)
+    if (usePostgres)
+    {
+        // Idempotently add newer columns to existing Neon PostgreSQL tables without losing data.
+        db.Database.ExecuteSqlRaw("""
+            ALTER TABLE "IntegrationSchemas" ADD COLUMN IF NOT EXISTS "TargetUrl" text;
+            ALTER TABLE "IntegrationSchemas" ADD COLUMN IF NOT EXISTS "SigningSecret" text;
+            ALTER TABLE "WebhookEvents" ADD COLUMN IF NOT EXISTS "EncryptedRawPayload" text;
+            ALTER TABLE "WebhookEvents" ADD COLUMN IF NOT EXISTS "RepairError" text;
+            ALTER TABLE "WebhookEvents" ADD COLUMN IF NOT EXISTS "DownstreamStatusCode" integer;
+            """);
+    }
+    else
     {
         // If an older local SQLite schema exists without new columns, recreate it cleanly.
         try
