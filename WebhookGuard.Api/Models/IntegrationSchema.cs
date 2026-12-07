@@ -27,5 +27,10 @@ public class IntegrationSchema
     /// </summary>
     public string? TargetUrl { get; set; }
 
+    /// <summary>
+    /// Optional HMAC-SHA256 secret used to verify incoming <c>X-Signature-256</c> headers.
+    /// </summary>
+    public string? SigningSecret { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

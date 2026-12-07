@@ -124,7 +124,7 @@ using (var scope = app.Services.CreateScope())
         try
         {
             _ = db.WebhookEvents.Select(e => new { e.DownstreamStatusCode, e.EncryptedRawPayload, e.RepairError }).FirstOrDefault();
-            _ = db.IntegrationSchemas.Select(s => new { s.TargetUrl, s.CreatedAt }).FirstOrDefault();
+            _ = db.IntegrationSchemas.Select(s => new { s.TargetUrl, s.SigningSecret, s.CreatedAt }).FirstOrDefault();
         }
         catch
         {

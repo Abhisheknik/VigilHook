@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -17,7 +18,8 @@ public sealed record ApproveReplayRequest(bool PromoteRule = true);
 public sealed record CreateIntegrationSchemaRequest(
     string SourceName,
     List<string> RequiredFields,
-    string? TargetUrl = null);
+    string? TargetUrl = null,
+    string? SigningSecret = null);
 
 [ApiController]
 [Route("api/[controller]")]
@@ -74,6 +76,16 @@ public class WebhooksController(
 
         using var reader = new StreamReader(Request.Body);
         var originalRawPayloadJson = await reader.ReadToEndAsync(cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(schema.SigningSecret))
+        {
+            var signatureHeader = Request.Headers["X-Signature-256"].FirstOrDefault();
+            if (!VerifyHmacSignature(originalRawPayloadJson, schema.SigningSecret, signatureHeader))
+            {
+                return Unauthorized(new { Error = "Invalid or missing X-Signature-256 HMAC signature." });
+            }
+        }
+
         var sanitizedPayloadJson = piiSanitizer.Sanitize(originalRawPayloadJson);
 
         var validation = schemaValidator.Validate(originalRawPayloadJson, schema);
@@ -172,6 +184,7 @@ public class WebhooksController(
                 s.RequiredFieldsJson,
                 s.MappingRulesJson,
                 s.TargetUrl,
+                HasSigningSecret = !string.IsNullOrWhiteSpace(s.SigningSecret),
                 s.CreatedAt
             })
             .ToListAsync(cancellationToken);
@@ -215,6 +228,7 @@ public class WebhooksController(
             RequiredFieldsJson = JsonSerializer.Serialize(fields),
             MappingRulesJson = "{}",
             TargetUrl = string.IsNullOrWhiteSpace(request.TargetUrl) ? null : request.TargetUrl.Trim(),
+            SigningSecret = string.IsNullOrWhiteSpace(request.SigningSecret) ? null : request.SigningSecret.Trim(),
             CreatedAt = DateTimeOffset.UtcNow
         };
 
@@ -446,6 +460,42 @@ public class WebhooksController(
         {
             logger.LogWarning(ex, "Downstream forwarding to {TargetUrl} failed.", targetUrl);
             return 502;
+        }
+    }
+
+    private static bool VerifyHmacSignature(string payload, string secret, string? signatureHeader)
+    {
+        if (string.IsNullOrWhiteSpace(signatureHeader))
+        {
+            return false;
+        }
+
+        const string prefix = "sha256=";
+        var hexSignature = signatureHeader.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? signatureHeader[prefix.Length..]
+            : signatureHeader;
+
+        if (!TryHexToBytes(hexSignature, out var providedBytes))
+        {
+            return false;
+        }
+
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        var computedBytes = hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
+        return CryptographicOperations.FixedTimeEquals(computedBytes, providedBytes);
+    }
+
+    private static bool TryHexToBytes(string hex, out byte[] bytes)
+    {
+        try
+        {
+            bytes = Convert.FromHexString(hex);
+            return true;
+        }
+        catch (FormatException)
+        {
+            bytes = [];
+            return false;
         }
     }
 
